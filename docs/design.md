@@ -34,14 +34,17 @@ PostgreSQL is authoritative. Each request reads one active version; replicas may
 
 Money uses integer minor units (`BIGINT`), percentages basis points, one ISO currency per quote, and positive integer quantities. Apply FKs, `NOT NULL`, unique keys and checks for amounts, windows, percentages and states.
 
+Schema conventions for V1: internal entity IDs use UUID; customer, sale, line, business and idempotency identifiers use `TEXT`; timestamps use `TIMESTAMPTZ` in UTC. Enumerated values are `TEXT` guarded by `CHECK` constraints. Rule-set states are `DRAFT` and `PUBLISHED`; draft sequence, checksum, and publication timestamp may be unset, while publication assigns a unique sequence and sets its publication metadata. Compatibility pairs store ascending stable promotion IDs and reference both promotions in the same rule-set version. Quote snapshots are JSONB columns (`input_snapshot`, `result_snapshot`, `explanation_snapshot`); quote lines use a stable `line_key`. Return records store `source_sale_id` and a unique `idempotency_key`; return lines use `(return_id, sale_line_key)` as their key. The singleton active pointer is seeded with a null version until the first publish. PostgreSQL triggers reject changes to published rule-set rows and children.
+
 | Entity | Key fields and purpose |
 |---|---|
 | `rule_set_version` | `id`, `sequence UNIQUE`, state, timestamps, checksum, `evaluator_version`. A published version and its children cannot be updated or deleted. |
 | `active_rule_set` | Singleton key, `version_id FK`; the one pointer changed at publish. |
 | `promotion` | Stable `id` and unique business key, retained across rule versions for redemption counting. |
-| `promotion_version` | `id`, `promotion_id FK`, `rule_set_version_id FK`, name, priority, exclusivity group, validity window, rule type, validated `config JSONB`; unique `(rule_set_version_id, promotion_id)`. Config carries mechanics such as thresholds, X/Y, fixed minor amount or basis points. |
+| `promotion_version` | `id`, `promotion_id FK`, `rule_set_version_id FK`, name, priority, exclusivity group, validity window, rule type, `once_per_customer_per_30_days`, validated `config JSONB`; unique `(rule_set_version_id, promotion_id)`. Config carries mechanics such as thresholds, X/Y, fixed minor amount or basis points. |
 | `promotion_target` | `promotion_version_id FK`, target type and ID; primary key over all three; lookup index `(target_type, target_id)`. |
 | `promotion_compatibility` | Versioned pair of promotion versions, overlap case and explicit `COMPATIBLE`/`INCOMPATIBLE` decision; unique sorted pair/case. Missing decision is unresolved, not compatible. |
+| `promotion_composition` | Versioned canonical stable promotion pair, overlap case and explicit `ADDITIVE_CAPPED` policy; unique sorted pair/case. Both pair tables reference promotions within the same rule-set version and are immutable after publication. |
 | `customer_visit` | Customer ID, completed `source_sale_id UNIQUE`, `visited_at`; index `(customer_id, visited_at)` for calendar-month counts. |
 | `quote`, `quote_line` | Quote stores customer, currency, `expires_at`, pinned rule/evaluator versions, canonical input, result and explanations (`JSONB`). Lines retain item/category, quantity, unit price, allocation and total. Immutable after creation. |
 | `customer_promotion_guard` | Composite primary key `(customer_id, promotion_id)`; row locked during actual redemption. |
