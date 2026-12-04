@@ -3,7 +3,6 @@ package com.prism.quote.api;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.prism.persistence.quote.QuoteEntity;
 import com.prism.persistence.quote.QuoteLineEntity;
 import com.prism.persistence.quote.QuoteLineRepository;
@@ -26,6 +25,7 @@ import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -186,7 +186,22 @@ public class QuoteService {
     }
 
     private Map<String, Object> asMap(JsonNode snapshot) {
-        return mapper.convertValue(snapshot, new TypeReference<>() { });
+        Map<String, Object> result = new LinkedHashMap<>();
+        snapshot.fields().forEachRemaining(field -> result.put(field.getKey(), plainValue(field.getValue())));
+        return result;
+    }
+
+    private Object plainValue(JsonNode value) {
+        if (value.isObject()) return asMap(value);
+        if (value.isArray()) {
+            List<Object> values = new ArrayList<>(value.size());
+            value.forEach(element -> values.add(plainValue(element)));
+            return values;
+        }
+        if (value.isNumber()) return value.numberValue();
+        if (value.isBoolean()) return value.booleanValue();
+        if (value.isTextual()) return value.textValue();
+        return null;
     }
 
     public static class QuoteNotFoundException extends RuntimeException { }

@@ -1,82 +1,60 @@
-# Prism P3 architecture and data model
+# Prism architecture and data model
 
-## Components
+## Component boundaries and implementation status
 
-One Spring Boot application; domain packages define future boundaries. `/api/health` remains the only implemented API. No business logic or other endpoints are added here.
+Prism is one modular Spring Boot application. The current quote path and rule publishing service are shown below; checkout, redemption, sale and return workflows are schema/design boundaries only.
 
 ```mermaid
 flowchart LR
-  API["HTTP adapters<br/>health exists; future APIs"]
-  PROMO["Promotion module<br/>draft and publish"]
-  QUOTE["Quote module<br/>snapshot and replay"]
-  PRICE["Pricing module<br/>request orchestration"]
-  ENGINE["Pricing engine<br/>deterministic calculation"]
-  REDEEM["Redemption module<br/>limits and ledger"]
-  SNAP["Rule snapshot loader<br/>compile by version"]
-  DB[("PostgreSQL<br/>rules, pointer, quotes,<br/>visits, sales and returns")]
-
-  API --> PROMO
-  API --> QUOTE
-  API --> REDEEM
-  PROMO --> DB
-  QUOTE --> PRICE
-  PRICE --> SNAP
-  SNAP --> DB
-  SNAP --> ENGINE
-  ENGINE --> PRICE
-  PRICE --> DB
-  REDEEM --> DB
+  UI["React/Vite UI"] -->|"/api/quotes"| API["Spring HTTP adapters<br/>health + quote create/retrieve"]
+  API --> QS["Quote service<br/>snapshot, price, store"]
+  QS --> SNAP["Active rule snapshot loader"]
+  SNAP --> DB[("PostgreSQL")]
+  QS --> PE["Pricing domain<br/>eligibility, applications,<br/>compatibility, composition, optimizer"]
+  PE --> QS
+  PUB["RulePublishingService<br/>Java service; no REST API"] --> DB
+  DB -. "future workflow tables" .-> SALE["Checkout, redemption,<br/>sale allocation and returns"]
 ```
 
-PostgreSQL is authoritative. Each request reads one active version; replicas may cache immutable snapshots by ID. Atomic publication gives each request a complete old or new version.
+The API currently implements `GET /api/health`, `POST /api/quotes`, and `GET /api/quotes/{id}`. Rule publishing is an internal Java service, not an HTTP API. A quote request loads the active snapshot once; snapshots are not cached across requests. PostgreSQL is the source of truth.
 
-## Data model
+## PostgreSQL schema
 
-Money uses integer minor units (`BIGINT`), percentages basis points, one ISO currency per quote, and positive integer quantities. Apply FKs, `NOT NULL`, unique keys and checks for amounts, windows, percentages and states.
+V1 and V2 define 15 tables. Money is `BIGINT` in integer minor units, rates use basis points, internal IDs use UUID, external identifiers use `TEXT`, and instants use `TIMESTAMPTZ`. Checks enforce positive quantities, nonnegative money, validity windows, canonical pair ordering and lifecycle/state values. FKs use restrictive deletion where historical references must remain. Quote snapshots are JSONB.
 
-Schema conventions for V1: internal entity IDs use UUID; customer, sale, line, business and idempotency identifiers use `TEXT`; timestamps use `TIMESTAMPTZ` in UTC. Enumerated values are `TEXT` guarded by `CHECK` constraints. Rule-set states are `DRAFT` and `PUBLISHED`; draft sequence, checksum, and publication timestamp may be unset, while publication assigns a unique sequence and sets its publication metadata. Compatibility pairs store ascending stable promotion IDs and reference both promotions in the same rule-set version. Quote snapshots are JSONB columns (`input_snapshot`, `result_snapshot`, `explanation_snapshot`); quote lines use a stable `line_key`. Return records store `source_sale_id` and a unique `idempotency_key`; return lines use `(return_id, sale_line_key)` as their key. The singleton active pointer is seeded with a null version until the first publish. PostgreSQL triggers reject changes to published rule-set rows and children.
-
-| Entity | Key fields and purpose |
+| Tables | Stored data and safeguards |
 |---|---|
-| `rule_set_version` | `id`, `sequence UNIQUE`, state, timestamps, checksum, `evaluator_version`. A published version and its children cannot be updated or deleted. |
-| `active_rule_set` | Singleton key, `version_id FK`; the one pointer changed at publish. |
-| `promotion` | Stable `id` and unique business key, retained across rule versions for redemption counting. |
-| `promotion_version` | `id`, `promotion_id FK`, `rule_set_version_id FK`, name, priority, exclusivity group, validity window, rule type, `once_per_customer_per_30_days`, validated `config JSONB`; unique `(rule_set_version_id, promotion_id)`. Config carries mechanics such as thresholds, X/Y, fixed minor amount or basis points. |
-| `promotion_target` | `promotion_version_id FK`, target type and ID; primary key over all three; lookup index `(target_type, target_id)`. |
-| `promotion_compatibility` | Versioned pair of promotion versions, overlap case and explicit `COMPATIBLE`/`INCOMPATIBLE` decision; unique sorted pair/case. Missing decision is unresolved, not compatible. |
-| `promotion_composition` | Versioned canonical stable promotion pair, overlap case and explicit `ADDITIVE_CAPPED` policy; unique sorted pair/case. Both pair tables reference promotions within the same rule-set version and are immutable after publication. |
-| `customer_visit` | Customer ID, completed `source_sale_id UNIQUE`, `visited_at`; index `(customer_id, visited_at)` for calendar-month counts. |
-| `quote`, `quote_line` | Quote stores customer, currency, `expires_at`, pinned rule/evaluator versions, canonical input, result and explanations (`JSONB`). Lines retain item/category, quantity, unit price, allocation and total. Immutable after creation. |
-| `customer_promotion_guard` | Composite primary key `(customer_id, promotion_id)`; row locked during actual redemption. |
-| `redemption` | Customer, stable promotion ID, rule version, `source_sale_id`, `idempotency_key`, `redeemed_at`; unique `(source_sale_id, promotion_id)` and unique idempotency key. Index `(customer_id, promotion_id, redeemed_at DESC)`. |
-| `sale_line_allocation` | `source_sale_id`, stable line key, original quantity, allocated discount, cumulative returned quantity and refunded discount; unique sale/line key. |
-| `return_record`, `return_line` | Return has unique idempotency key and sale ID; lines reference allocation, quantity and exact refund amount. Unique `(return_id, sale_line_key)`. |
+| `rule_set_version`, `active_rule_set` | Version UUID, unique published sequence, lifecycle state, checksum/evaluator version and the singleton active pointer. The pointer may initially be null. |
+| `promotion`, `promotion_version`, `promotion_target` | Stable promotion ID/business key; rule-version-specific metadata, validity, type and JSONB configuration; normalized product/category targets. Version/promotion pair is unique. |
+| `promotion_compatibility`, `promotion_composition` | Rule-version-scoped canonical promotion pairs, overlap case, compatibility decision and `ADDITIVE_CAPPED` policy. Unique per pair/case; composition migration is V2. |
+| `customer_visit`, `customer_promotion_guard`, `redemption` | Completed-sale visit key; per-customer/promotion guard key; redemption sale/idempotency keys and lookup index. The quote path reads visit and redemption history; it does not write these rows. |
+| `quote`, `quote_line` | Customer/currency, expiry, pinned rule/evaluator versions, input/result/explanation snapshots and line details. Quote creation writes quote and lines in one transaction. |
+| `sale_line_allocation`, `return_record`, `return_line` | Original and cumulative sale/return quantities and discounts; unique return idempotency key, restrictive references and checks preventing over-return/refund. These tables have no application persistence workflow yet. |
 
-JSONB configs are validated at publish. Published rows are immutable. Customer, catalog, payment and refund execution remain external.
+PostgreSQL triggers reject updates/deletes to published rule-set versions and changes to their child rules/decisions. Draft rows can be changed at the database level, but the current publishing service accepts a complete snapshot and publishes it atomically; there is no draft-management API or workflow.
 
-## Publishing and pricing
+## Publishing, quotes and pricing
 
-Publish transaction: lock active pointer first; validate snapshot; assign next sequence; insert and mark the full version; update pointer; commit. Publishers serialize; a stale expected base fails and must rebase. Any failure rolls back. Replicas read the pointer per request; DB outage fails closed.
+`RulePublishingService.publish` runs in one transaction. It locks the active pointer before validating the expected base version and assigning the next sequence, stores the version and all children, marks it published, then updates the pointer. Competing publishers serialize; a stale base fails. Any exception rolls the transaction back. Previously published versions remain immutable. The application currently has no rule-publishing endpoint.
 
-Filter the at-most-500 rules by validity, targets and customer context; generate item/category, cheapest-free X/Y, bundle and order-level applications. Eligibility (visits and prior redemptions) is separate from compatibility. A shared non-null exclusivity group conflicts (assumption from “exclusivity”); otherwise require an explicit versioned matrix decision. Different or null groups alone never imply compatibility. The supplied assessment has no stacking matrix for overlapping item/item, item/bundle, item/X-Y, item/order, bundle/bundle, bundle/X-Y, bundle/order, X-Y/X-Y, X-Y/order or order/order pairs. Reject potentially overlapping unresolved pairs at publish/pricing; implement no inferred stacking behavior.
+Quote creation reads one active snapshot, checks eligibility, calculates single-promotion applications, and sends combinations through the compatibility evaluator, composition evaluator and exact optimizer. It stores the original request and result/explanation snapshots with the rule-set ID and `evaluator_version`. `GET` returns that stored result; computational historical replay, checkout validation, and evaluator-version availability management are not implemented. The default quote TTL is 15 minutes; retrieval does not enforce expiry. Quotes neither reserve nor consume redemptions.
 
-Exact branch-and-bound orders applications by maximum possible savings descending, then stable promotion-version ID, line set and application key. Explore only assessment-approved combinations. A safe lower bound is `max(0, current total - sum(remaining candidate maximum savings))`; each maximum is a proven upper bound on that promotion's reduction in any remaining state, capped at current payable total. Prune only when this bound is at least the best complete total. Overcounting conflicts is loose but safe. Winner order: lowest total, fewest promotions, assessment-defined priority direction, then stable IDs. The supplied assessment omits priority direction; provisional assumption: lower numeric value ranks first. Record applied/rejected reasons; use no floating point or unordered iteration.
+The optimizer uses deterministic include-first exact branch-and-bound, ordering candidates by descending individual discount then promotion UUID. It composes candidates only through the existing evaluators. Same non-null exclusivity groups are incompatible; otherwise each multi-promotion pair needs an explicit compatible decision and explicit composition policy. Missing or incompatible decisions reject the whole combination. `ADDITIVE_CAPPED` sums line discounts capped at original line values, then order discounts capped at the remaining cart total. Single promotions need no pair decision.
 
-Combinations can grow exponentially. Use an observable deterministic state ceiling; on exhaustion return `PRICING_SEARCH_BUDGET_EXCEEDED`, never a best-so-far total. Measure candidates, states and latency; benchmark 30 lines, 500 active rules and 200 requests/second before claiming p95 below 50 ms. If reached, constrain publishing or revisit requirements; never silently approximate.
+The safe lower bound subtracts the sum of remaining single-candidate discount upper bounds from the current total, floored at zero. Conflicts and caps can only reduce actual savings, so this bound cannot exceed the best attainable final total. It prunes only when `lowerBound > incumbentTotal`; equality is explored. Every visited state, including root and terminal states, counts against a deterministic budget. Exhaustion returns `PRICING_SEARCH_BUDGET_EXCEEDED` without an incumbent. Results rank by lowest total, fewest promotions, sorted priority vector (lexicographically according to configured `LOWER_FIRST` or `HIGHER_FIRST`), then sorted stable promotion IDs. The direction is optional; if a tie needs priority comparison and it is absent, pricing returns `UNRESOLVED_PRIORITY`.
 
-Use integer basis-point discounts, rounding down to a minor unit (assumption). Allocate order discounts proportionally: floor each eligible line share, then distribute remainder units by descending fractional remainder and stable line key. Persist allocations at sale. A return transaction inserts a unique idempotency key, locks sale-line allocations in stable order, checks returned quantity ≤ sold quantity, calculates the refund and updates cumulative quantities/amounts plus return lines, then commits together. For allocation `D` on quantity `Q`, cumulative refunded discount at returned quantity `r` is `floor(D*r/Q)`; refund only the increase since the previous return. The last return gets the remainder. Duplicate return keys return the prior result; rollback leaves no partial allocation. External refund execution must reuse the key idempotently.
+Order discounts remain distinct from line discounts in pricing results. `OrderLevelDiscountAllocator` provides proportional integer largest-remainder allocation with line-ID tie-breaking, but quote persistence currently stores the combination's line-level allocations and does not invoke this allocator for order-level amounts. Sale/return persistence does not yet use those allocations. The domain `ReturnRefundCalculator` is also standalone; it does not prevent duplicate persisted returns.
 
-## Transactions, quotes and limits
+## Eligibility, transactions and limits
 
-Quote creation is read-only: save input, result, explanation and pinned immutable rule/evaluator versions; consume/reserve nothing. Replay uses only those exact versions. If the evaluator is unavailable, replay waits until its release is restored; the snapshot remains auditable. Checkout validates quote identity, matching cart and `expires_at`, then rechecks promotion windows and time-sensitive eligibility against pinned rules. Expired quotes fail; expired promotions are not guaranteed redeemable. Only completed sales record redemptions.
+Promotion validity is start-inclusive/end-exclusive. Percentage calculations use integer basis points and round down to a minor unit; fixed discounts apply per eligible unit and are capped at unit price. Combination compatibility is never inferred from different/null exclusivity groups. Missing pair decisions remain unresolved.
 
-Nth-visit rules count completed sales within a calendar month; timezone and whether checkout counts as the Nth visit are assumptions. `source_sale_id` makes visit insertion idempotent. The separate once-per-30-days limit uses actual redemption timestamps over a rolling 30×24 hours, per customer/promotion.
+For Nth-visit eligibility, the quote service counts `customer_visit` rows in the current UTC calendar month and evaluates `completed count + 1` as the proposed visit. This assumes the quote is for the next completed visit; visit writes on completed sale are not implemented. Rolling once-per-30-days eligibility reads the latest redemption over the preceding 30×24 hours; actual redemption insertion, guard-row locking and duplicate-sale handling are not implemented. The schema provides the keys and guard table, but no checkout/redemption transaction service exists.
 
-After sale completion, one transaction checks for an existing redemption, upserts the guard with `ON CONFLICT DO NOTHING`, locks it `FOR UPDATE`, then rechecks for duplicates and the rolling limit before inserting. Unique `(source_sale_id, promotion_id)` and idempotency keys prevent duplicate redemption. Concurrent first guard inserts serialize on the primary key; later requests serialize on the row lock. Ineligible promotions write no redemption. Rollback consumes no limit; retry with the same key. Quotes and checkout do not consume limits.
+## Failure handling, assumptions and exclusions
 
-## Failure modes and assumptions
+Invalid quote input returns HTTP 400, missing quote HTTP 404, missing active rules HTTP 503, and optimizer errors HTTP 422. Pricing fails closed on unresolved combinations or search-budget exhaustion. Publishing rolls back on validation, stale-base or persistence failure. Database outage prevents quote/publish work. The API has no auth; do not expose it beyond trusted local development without adding an access-control design.
 
-- Database outage: fail closed with bounded retries; publish rollback preserves the active version. Search limit returns its explicit error. Missing evaluator permits audit only, not replay.
-- Confirm/assumptions: the assessment omits overlap stacking and priority direction; lower numeric priority is provisional. Confirm tie order, exclusivity-group meaning, visit timezone/current-sale counting, percentage rounding, fixed-discount scope and quote-validity duration. No expired promotion is promised; checkout rechecks validity and eligibility against pinned rules.
-- Assumed: completed order defines a visit; pending checkout counts as the next visit, recorded only on completion. The 30-day limit is per customer/promotion on actual redemptions.
-- Deliberately excluded: auth, external customer/catalog systems, payments/refund execution, distributed locks, Redis, Kafka, microservices, and REST endpoints beyond health.
+Assessment details not fully specified remain assumptions: UTC calendar month for visits; the quote represents the next visit (`count + 1`); basis-point rounding is down; percentage/fixed mechanics follow the approved domain rules. Priority direction must be configured when needed; no default direction is assumed. Pair compatibility and composition must be explicit; unspecified overlapping combinations are rejected. The p95 target (under 50 ms for 30 lines, 500 active rules and 200 requests/second) is unbenchmarked and must not be claimed as met.
+
+Deliberate exclusions include authentication, catalog/customer integrations, checkout, completed-sale/redemption recording, persisted return/refund workflows, payment/refund execution, Redis, Kafka, Kubernetes and microservices.
