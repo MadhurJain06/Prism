@@ -26,7 +26,7 @@ The example values are for local development only. `.env` is ignored by Git. Cha
 | Backend health | `http://localhost:8080/api/health` |
 | PostgreSQL | `localhost:5432` |
 
-The frontend is served as a production Vite build through Nginx. It forwards `/api/*` to the backend over the Compose network; the backend connects to PostgreSQL using the `postgres` service hostname. Flyway runs migrations at backend startup. To change host ports, set `FRONTEND_PORT`, `BACKEND_PORT`, or `POSTGRES_PORT` in `.env`. The API is also available through the frontend origin at `http://localhost:5173/api`.
+The frontend is served as a production Vite build through Nginx. It forwards `/api/*` to the backend over the Compose network; the backend connects to PostgreSQL using the `postgres` service hostname. Flyway runs migrations at backend startup. To change host ports, set `FRONTEND_PORT`, `BACKEND_PORT`, or `POSTGRES_PORT` in `.env`. If you change `FRONTEND_PORT`, also set `PRISM_CORS_ALLOWED_ORIGIN` to match (for example `FRONTEND_PORT=3000` needs `PRISM_CORS_ALLOWED_ORIGIN=http://localhost:3000`); otherwise the backend rejects quote requests from the UI with HTTP 403. The API is also available through the frontend origin at `http://localhost:5173/api`.
 
 Useful stack commands:
 
@@ -39,6 +39,24 @@ docker compose restart    # restart running services
 docker compose down       # remove containers/network; retain PostgreSQL volume
 docker compose up -d      # start again in the background
 ```
+
+## Demo data
+
+A fresh database has no published rule set, so every quote returns 503. `scripts/demo-seed.sql` publishes a small demo rule set (apparel percentage discounts, a fixed mug discount, a 5% order-level threshold, plus an expired and an Nth-visit promotion that show up as ineligible). It is not a Flyway migration and is never applied automatically.
+
+With the stack running (so Flyway has migrated the schema) and no rule set published yet, load it from the project root. In PowerShell:
+
+```powershell
+Get-Content scripts/demo-seed.sql | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U prism -d prism
+```
+
+In bash:
+
+```bash
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U prism -d prism < scripts/demo-seed.sql
+```
+
+Use your `POSTGRES_USER` / `POSTGRES_DB` values if you changed them in `.env`. The script runs in one transaction and refuses to run if a rule set is already active. Then open the simulator, click **Load sample cart** and **Calculate quote** to see discounts. Published rule sets are immutable, so to start over, stop the stack and run `docker compose down -v`. This deletes all PostgreSQL data, including quotes.
 
 ## Local development
 
